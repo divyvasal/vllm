@@ -76,6 +76,53 @@ def test_basic_cumem():
 
 
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
+def test_bounded_transient_scope_releases_stranded_blocks():
+    """Freed varied-size blocks inside a user MemPool are cached by exact
+    size -- never split for smaller requests, never merged, and invisible to
+    torch.cuda.empty_cache() -- so they are only reclaimed when their pool
+    context exits. A long initialization phase that churns varied-size
+    transients inside ONE pool context (e.g. per-layer weight repacking of a
+    large MoE) strands physical memory roughly equal to its total churn.
+    bounded_transient_scope() bounds the stranding to one scope: transients
+    die with the scope while live allocations made inside it keep their tag
+    and survive sleep/wake.
+    """
+    allocator = get_mem_allocator_instance()
+    free_before = torch.accelerator.get_memory_info()[0]
+
+    live = []
+    with allocator.use_memory_pool():
+        for i in range(8):
+            with allocator.bounded_transient_scope():
+                # varied-size transient churn, freed inside the scope; the
+                # sizes are all distinct so an unbounded pool could not
+                # reuse any freed block for the next allocation.
+                transient = torch.empty(
+                    (128 + 64 * i) * 1024 * 1024, dtype=torch.uint8, device=DEVICE_TYPE
+                )
+                del transient
+                # a live allocation made inside the scope must survive it
+                live.append(torch.full((16,), i, dtype=torch.int64, device=DEVICE_TYPE))
+
+        # Still inside the outer pool: without the bounded scopes the eight
+        # distinct-size freed blocks (~2.8 GiB) would remain stranded in the
+        # pool cache; with them, only the small live tensors remain.
+        free_inside = torch.accelerator.get_memory_info()[0]
+        assert free_before - free_inside < GiB_bytes // 2, (
+            "transient churn stranded memory despite bounded scopes: "
+            f"{(free_before - free_inside) / GiB_bytes:.2f} GiB held"
+        )
+
+    # tags are tracked per allocation, not per pool: sleep/wake must round-trip
+    # the live tensors created inside the nested scopes.
+    allocator.sleep()
+    allocator.wake_up()
+    for i, t in enumerate(live):
+        expected = torch.full((16,), i, dtype=torch.int64, device=DEVICE_TYPE)
+        assert torch.equal(t, expected)
+
+
+@create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
 @pytest.mark.skipif(current_platform.is_xpu(), reason="CUDA graph not supported on XPU")
 def test_cumem_with_cudagraph():
     allocator = get_mem_allocator_instance()

@@ -19,6 +19,9 @@ from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_local_expert_ids,
 )
+from vllm.model_executor.model_loader.utils import (
+    rotate_bounded_transient_scope,
+)
 from vllm.model_executor.model_loader.weight_utils import (
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
@@ -424,7 +427,14 @@ class DefaultModelLoader(BaseModelLoader):
 
         self._init_ep_weight_filter(model_config)
 
-        loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
+        # Under enable_sleep_mode the load runs inside a cumem MemPool; the
+        # per-tensor transients of weight iteration strand in the pool (user
+        # pools never split, merge, or release cached blocks) and accumulate
+        # to ~checkpoint size by the end of loading. Rotate a bounded scope
+        # every N tensors to cap the stranding (no-op without sleep mode).
+        loaded_weights = model.load_weights(
+            rotate_bounded_transient_scope(self.get_all_weights(model_config, model))
+        )
 
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(

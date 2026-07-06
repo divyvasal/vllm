@@ -4,7 +4,7 @@
 
 import inspect
 import warnings
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -98,9 +98,55 @@ def initialize_model(
     return model
 
 
+def _cumem_bounded_transient_scope():
+    """Return a context-manager factory bounding pool-stranded transients.
+
+    Resolves the active CuMemAllocator lazily: cumem is only importable on
+    CUDA, and the allocator only exists when sleep mode created it. Returns a
+    nullcontext factory otherwise, so call sites can use it unconditionally.
+    """
+    try:
+        from vllm.device_allocator.cumem import CuMemAllocator
+    except ImportError:
+        return nullcontext
+    allocator = CuMemAllocator.instance
+    if allocator is None:
+        return nullcontext
+    return allocator.bounded_transient_scope
+
+
+def rotate_bounded_transient_scope(weights_iter, every: int = 256):
+    """Yield from ``weights_iter`` inside a periodically-rotated bounded pool
+    scope (see ``CuMemAllocator.bounded_transient_scope``).
+
+    Weight iteration materializes one transient per checkpoint tensor; under a
+    cumem pool those varied-size frees strand (never split/merged/released),
+    accumulating to roughly the checkpoint size by the end of loading.
+    Rotating the scope every ``every`` tensors caps the stranding at one
+    window while parameters created inside remain live and correctly tagged.
+    No-op overhead when no pool context is active.
+    """
+    factory = _cumem_bounded_transient_scope()
+    if factory is nullcontext:
+        yield from weights_iter
+        return
+    scope = factory()
+    scope.__enter__()
+    try:
+        for count, item in enumerate(weights_iter, 1):
+            yield item
+            if count % every == 0:
+                scope.__exit__(None, None, None)
+                scope = factory()
+                scope.__enter__()
+    finally:
+        scope.__exit__(None, None, None)
+
+
 def process_weights_after_loading(
     model: nn.Module, model_config: ModelConfig, target_device: torch.device
 ) -> None:
+    transient_scope = _cumem_bounded_transient_scope()
     for _, module in model.named_modules():
         quant_method = getattr(module, "quant_method", None)
         if isinstance(quant_method, QuantizeMethodBase):
@@ -109,7 +155,16 @@ def process_weights_after_loading(
             # to be on the global target device. This scope is for the
             # case where cpu offloading is used, where we will move the
             # parameters onto device for processing and back off after.
-            with device_loading_context(module, target_device):
+            #
+            # Under enable_sleep_mode the whole load runs inside a cumem
+            # MemPool, which strands every freed varied-size transient until
+            # the pool context exits (user pools neither split nor release
+            # cached blocks). Scoping each module's repacking into a
+            # short-lived nested pool bounds that stranding to one module --
+            # without it, a large MoE's per-layer conversion transients
+            # accumulate to ~2-3x the weight bytes and OOM co-resident GPUs
+            # (see CuMemAllocator.bounded_transient_scope).
+            with device_loading_context(module, target_device), transient_scope():
                 quant_method.process_weights_after_loading(module)
             # Repacking transients above can leave large amounts of memory in
             # the caching allocator, which starves the OS on UMA devices.

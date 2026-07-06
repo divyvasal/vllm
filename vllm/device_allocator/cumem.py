@@ -135,7 +135,12 @@ class CuMemAllocator:
     def __init__(self):
         self.pointer_to_data: dict[int, AllocationData] = {}
         self.current_tag: str = CuMemAllocator.default_tag
-        self.allocator_and_pools: dict[str, Any] = {}
+        # tag -> stack of (MemPool, allocator) entries. A stack (not a single
+        # slot) because pool contexts may NEST for the same tag: long
+        # initialization phases open short-lived inner pools per module (see
+        # use_memory_pool docstring) and every entry must stay referenced
+        # until release_pools() for the pytorch/pytorch#146431 workaround.
+        self.allocator_and_pools: dict[str, list[Any]] = {}
         # Creating strong references to the two callbacks here to prevent
         # these ephemeral bound-method objects being garbage collected.
         # See discussions in https://github.com/vllm-project/vllm/pull/22724
@@ -163,7 +168,9 @@ class CuMemAllocator:
         if not self.allocator_and_pools:
             return
 
-        pool_entries = list(self.allocator_and_pools.values())
+        pool_entries = [
+            entry for entries in self.allocator_and_pools.values() for entry in entries
+        ]
         self.allocator_and_pools.clear()
 
         mem_pools = [entry[0] for entry in pool_entries]
@@ -343,7 +350,7 @@ class CuMemAllocator:
                 # and the memory pool.
                 # to avoid the issue, we keep a reference of the data.
                 # see https://github.com/pytorch/pytorch/issues/146431 .
-                self.allocator_and_pools[tag] = data
+                self.allocator_and_pools.setdefault(tag, []).append(data)
                 yield
                 # PyTorch's bug, calling torch.cuda.empty_cache() will error
                 # when using pluggable allocator, see
@@ -365,6 +372,37 @@ class CuMemAllocator:
             self.current_tag = old_tag
             if expandable_was_enabled:
                 torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+
+    @contextmanager
+    def bounded_transient_scope(self):
+        """Scope transient allocations into a short-lived nested pool.
+
+        Freed blocks inside a pluggable-allocator ``MemPool`` are cached by
+        exact size: they are never split for smaller requests, never merged,
+        and ``torch.cuda.empty_cache()`` does not visit user pools -- they are
+        only reclaimed by the snapshot sweep when their pool context exits.
+        A long initialization phase that allocates varied-size transients
+        inside ONE pool context (e.g. per-layer weight repacking/quantization
+        for a large MoE) therefore strands physical memory roughly equal to
+        its total churn: gpt-oss-120b (61 GB of weights) transiently holds
+        >140 GB under ``enable_sleep_mode`` and OOMs unless the GPU is
+        otherwise empty, while the same load without sleep mode peaks far
+        lower because the default allocator splits and reuses freed blocks.
+
+        Wrapping each phase in this scope bounds the stranding to one phase:
+        the inner pool's unused allocations are swept when the scope exits,
+        while live allocations made inside it (parameters) keep the current
+        tag and remain valid -- offloading tracks tags via
+        ``pointer_to_data``, not pool identity.
+
+        No-op when the allocator is not currently in use (no active pool
+        context), so callers can use it unconditionally.
+        """
+        if not self.allocator_and_pools:
+            yield
+            return
+        with self.use_memory_pool(tag=self.current_tag):
+            yield
 
     def get_current_usage(self) -> int:
         """
