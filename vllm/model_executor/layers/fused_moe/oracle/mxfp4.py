@@ -772,108 +772,114 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             new_shape = list(shape)
             return x.reshape(*new_shape)
 
-        w13_weight_scale = swap_every_two_rows(w13_weight_scale, -2)
-        w13_weight = swap_every_two_rows(w13_weight, -2)
-        w13_bias = swap_every_two_rows(w13_bias, -1)
-
-        # Shuffle weights and scaling factors for transposed mma output
-        gemm1_weights_shuffled = []
-        gemm1_scales_shuffled = []
-        gemm2_weights_shuffled = []
-        gemm2_scales_shuffled = []
-        gemm1_bias_shuffled = []
-        gemm2_bias_shuffled = []
+        # Shuffle weights and scaling factors for transposed mma output.
+        #
+        # STREAMED, expert-by-expert, into preallocated outputs. The previous
+        # implementation materialized (1) a full row-swapped copy of w13 (+
+        # scales + bias), (2) shuffled per-expert copies of every tensor
+        # accumulated in Python lists, and (3) another full copy from
+        # torch.stack -- all while the original parameters were still alive on
+        # the layer. Peak transient reached ~3x the MoE weight bytes: for
+        # gpt-oss-120b (61 GB of weights) initialization transiently held
+        # >140 GB and OOM'd unless the 180 GB GPU was otherwise EMPTY. Applying
+        # the w1/w3 swap per expert and writing each expert straight into a
+        # preallocated output caps the overhead at the outputs (same bytes as
+        # the inputs) plus one expert of staging.
         epilogue_tile_m = 128
+
+        w13_out = torch.empty_like(w13_weight.view(torch.uint8))
+        w2_out = torch.empty_like(w2_weight.view(torch.uint8))
+        # nvfp4_block_scale_interleave returns one flat uint8 vector per
+        # expert; store flat and restore the logical shape after the loop.
+        w13_scale_out = torch.empty(
+            (num_experts, 2 * intermediate_size * (hidden_size // sf_block_size)),
+            dtype=torch.uint8,
+            device=w13_weight_scale.device,
+        )
+        w2_scale_out = torch.empty(
+            (num_experts, hidden_size * (intermediate_size // sf_block_size)),
+            dtype=torch.uint8,
+            device=w2_weight_scale.device,
+        )
+        w13_bias_out = torch.empty(
+            (num_experts, w13_bias.shape[1], 1),
+            dtype=w13_bias.dtype,
+            device=w13_bias.device,
+        )
+        w2_bias_out = torch.empty(
+            (num_experts, w2_bias.shape[1], 1),
+            dtype=w2_bias.dtype,
+            device=w2_bias.device,
+        )
+
         for i in range(num_experts):
+            # w1/w3 swap for this expert only (was a full-tensor copy).
+            w13_weight_i = swap_every_two_rows(w13_weight[i], -2).view(torch.uint8)
+            w13_scale_i = swap_every_two_rows(w13_weight_scale[i], -2).view(torch.uint8)
+            w13_bias_i = swap_every_two_rows(w13_bias[i], -1).reshape(-1, 1)
+
             # w13 weight
             permute_indices = get_w2_permute_indices_with_cache(
                 _cache_permute_indices,
-                w13_weight[i].view(torch.uint8),
+                w13_weight_i,
                 epilogue_tile_m,
             )
-            gemm1_weights_shuffled.append(
-                w13_weight[i]
-                .view(torch.uint8)[permute_indices.to(w13_weight.device)]
-                .contiguous()
-            )
+            w13_out[i] = w13_weight_i[permute_indices.to(w13_weight_i.device)]
             # w13 scale
             permute_sf_indices = get_w2_permute_indices_with_cache(
                 _cache_permute_indices,
-                w13_weight_scale[i].view(torch.uint8),
+                w13_scale_i,
                 epilogue_tile_m,
                 num_elts_per_sf=16,
             )
-            gemm1_scales_shuffled.append(
-                nvfp4_block_scale_interleave(
-                    w13_weight_scale[i]
-                    .view(torch.uint8)[permute_sf_indices.to(w13_weight_scale.device)]
-                    .contiguous()
-                )
-            )
+            w13_scale_out[i] = nvfp4_block_scale_interleave(
+                w13_scale_i[permute_sf_indices.to(w13_scale_i.device)].contiguous()
+            ).reshape(-1)
             # w13 bias
             permute_bias_indices = get_w2_permute_indices_with_cache(
                 _cache_permute_indices,
-                w13_bias[i].clone().reshape(-1, 1),
+                w13_bias_i,
                 epilogue_tile_m,
             )
-            gemm1_bias_shuffled.append(
-                w13_bias[i]
-                .clone()
-                .reshape(-1, 1)[permute_bias_indices.to(w13_bias.device)]
-                .contiguous()
-            )
+            w13_bias_out[i] = w13_bias_i[permute_bias_indices.to(w13_bias_i.device)]
             # w2 weight
+            w2_weight_i = w2_weight[i].view(torch.uint8)
             permute_indices = get_w2_permute_indices_with_cache(
                 _cache_permute_indices,
-                w2_weight[i].view(torch.uint8),
+                w2_weight_i,
                 epilogue_tile_m,
             )
-            gemm2_weights_shuffled.append(
-                w2_weight[i]
-                .view(torch.uint8)[permute_indices.to(w2_weight.device)]
-                .contiguous()
-            )
+            w2_out[i] = w2_weight_i[permute_indices.to(w2_weight_i.device)]
             # w2 scale
+            w2_scale_i = w2_weight_scale[i].view(torch.uint8)
             permute_sf_indices = get_w2_permute_indices_with_cache(
                 _cache_permute_indices,
-                w2_weight_scale[i].view(torch.uint8),
+                w2_scale_i,
                 epilogue_tile_m,
                 num_elts_per_sf=16,
             )
-            gemm2_scales_shuffled.append(
-                nvfp4_block_scale_interleave(
-                    w2_weight_scale[i]
-                    .view(torch.uint8)[permute_sf_indices.to(w2_weight_scale.device)]
-                    .contiguous()
-                )
-            )
+            w2_scale_out[i] = nvfp4_block_scale_interleave(
+                w2_scale_i[permute_sf_indices.to(w2_scale_i.device)].contiguous()
+            ).reshape(-1)
             # w2 bias
+            w2_bias_i = w2_bias[i].reshape(-1, 1)
             permute_indices = get_w2_permute_indices_with_cache(
                 _cache_permute_indices,
-                w2_bias[i].clone().reshape(-1, 1),
+                w2_bias_i,
                 epilogue_tile_m,
             )
-            gemm2_bias_shuffled.append(
-                w2_bias[i]
-                .clone()
-                .reshape(-1, 1)[permute_indices.to(w2_bias.device)]
-                .contiguous()
-            )
+            w2_bias_out[i] = w2_bias_i[permute_indices.to(w2_bias_i.device)]
 
-        w13_weight = torch.stack(gemm1_weights_shuffled)
-        w13_weight_scale = (
-            torch.stack(gemm1_scales_shuffled)
-            .reshape(num_experts, 2 * intermediate_size, hidden_size // sf_block_size)
-            .view(torch.float8_e4m3fn)
-        )
-        w2_weight = torch.stack(gemm2_weights_shuffled)
-        w2_weight_scale = (
-            torch.stack(gemm2_scales_shuffled)
-            .reshape(num_experts, hidden_size, intermediate_size // sf_block_size)
-            .view(torch.float8_e4m3fn)
-        )
-        w13_bias = torch.stack(gemm1_bias_shuffled).reshape(num_experts, -1)
-        w2_bias = torch.stack(gemm2_bias_shuffled).reshape(num_experts, -1)
+        w13_weight = w13_out
+        w13_weight_scale = w13_scale_out.reshape(
+            num_experts, 2 * intermediate_size, hidden_size // sf_block_size
+        ).view(torch.float8_e4m3fn)
+        w2_weight = w2_out
+        w2_weight_scale = w2_scale_out.reshape(
+            num_experts, hidden_size, intermediate_size // sf_block_size
+        ).view(torch.float8_e4m3fn)
+        w13_bias = w13_bias_out.reshape(num_experts, -1)
+        w2_bias = w2_bias_out.reshape(num_experts, -1)
 
         return (
             w13_weight,
